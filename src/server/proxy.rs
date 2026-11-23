@@ -1,4 +1,5 @@
 use std::collections::HashMap;
+use std::net::{IpAddr, SocketAddr};
 use std::sync::{Arc, RwLock};
 
 use anyhow::Context;
@@ -160,19 +161,40 @@ async fn run_http_proxy(
 ) -> anyhow::Result<()> {
     let listener = TcpListener::bind(format!("0.0.0.0:{port}")).await?;
     tracing::info!(port, "HTTP proxy listening");
+    serve_http(
+        listener,
+        route_table,
+        challenge_store,
+        client,
+        has_tls,
+        https_port,
+    )
+    .await
+}
 
+async fn serve_http(
+    listener: TcpListener,
+    route_table: RouteTable,
+    challenge_store: ChallengeStore,
+    client: reqwest::Client,
+    has_tls: bool,
+    https_port: u16,
+) -> anyhow::Result<()> {
     loop {
         let (stream, addr) = listener.accept().await?;
         let rt = route_table.clone();
         let cs = challenge_store.clone();
         let client = client.clone();
+        let peer = Peer::new(addr, Scheme::Http);
 
         tokio::spawn(async move {
             let service = service_fn(move |req: Request<Incoming>| {
                 let rt = rt.clone();
                 let cs = cs.clone();
                 let client = client.clone();
-                async move { handle_http_request(req, &rt, &cs, &client, has_tls, https_port).await }
+                async move {
+                    handle_http_request(req, peer, &rt, &cs, &client, has_tls, https_port).await
+                }
             });
 
             if let Err(e) = http1::Builder::new()
@@ -221,6 +243,7 @@ async fn run_https_proxy(
         let acceptor = acceptor.clone();
         let rt = route_table.clone();
         let client = client.clone();
+        let peer = Peer::new(addr, Scheme::Https);
 
         tokio::spawn(async move {
             let tls_stream = match acceptor.accept(stream).await {
@@ -234,7 +257,7 @@ async fn run_https_proxy(
             let service = service_fn(move |req: Request<Incoming>| {
                 let rt = rt.clone();
                 let client = client.clone();
-                async move { forward_request(req, &rt, &client).await }
+                async move { forward_request(req, peer, &rt, &client).await }
             });
 
             if let Err(e) = http1::Builder::new()
@@ -277,6 +300,7 @@ async fn run_https_proxy_dynamic(
         let acceptor = acceptor.clone();
         let rt = route_table.clone();
         let client = client.clone();
+        let peer = Peer::new(addr, Scheme::Https);
 
         tokio::spawn(async move {
             let tls_stream = match acceptor.accept(stream).await {
@@ -290,7 +314,7 @@ async fn run_https_proxy_dynamic(
             let service = service_fn(move |req: Request<Incoming>| {
                 let rt = rt.clone();
                 let client = client.clone();
-                async move { forward_request(req, &rt, &client).await }
+                async move { forward_request(req, peer, &rt, &client).await }
             });
 
             if let Err(e) = http1::Builder::new()
@@ -308,6 +332,7 @@ async fn run_https_proxy_dynamic(
 /// configured, or forward to upstream.
 async fn handle_http_request(
     req: Request<Incoming>,
+    peer: Peer,
     route_table: &RouteTable,
     challenge_store: &ChallengeStore,
     client: &reqwest::Client,
@@ -355,7 +380,7 @@ async fn handle_http_request(
     }
 
     // No TLS — forward directly
-    forward_request(req, route_table, client).await
+    forward_request(req, peer, route_table, client).await
 }
 
 /// Check if a request is a WebSocket upgrade.
@@ -369,6 +394,7 @@ fn is_websocket_upgrade(req: &Request<Incoming>) -> bool {
 /// Handle a WebSocket upgrade by tunneling to the upstream app.
 async fn handle_websocket_upgrade(
     req: Request<Incoming>,
+    peer: Peer,
     upstream_port: u16,
 ) -> Result<Response<BoxBody>, hyper::Error> {
     use hyper::body::Bytes;
@@ -379,7 +405,7 @@ async fn handle_websocket_upgrade(
         .map(|pq| pq.as_str())
         .unwrap_or("/")
         .to_string();
-    let headers = req.headers().clone();
+    let headers = upstream_headers(req.headers(), peer);
 
     // Connect to upstream
     let mut upstream = match TcpStream::connect(format!("127.0.0.1:{upstream_port}")).await {
@@ -508,9 +534,70 @@ async fn handle_websocket_upgrade(
     Ok(resp.body(BoxBody::new(Bytes::new())).unwrap())
 }
 
+/// Scheme of the listener a request arrived on.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Scheme {
+    Http,
+    Https,
+}
+
+/// The connection a request came in on: client address and listener scheme.
+#[derive(Debug, Clone, Copy)]
+struct Peer {
+    ip: IpAddr,
+    scheme: Scheme,
+}
+
+impl Peer {
+    fn new(addr: SocketAddr, scheme: Scheme) -> Self {
+        Self {
+            ip: addr.ip().to_canonical(),
+            scheme,
+        }
+    }
+}
+
+/// Whether a header carries forwarding information. Only the proxy knows who
+/// connected, so these are never passed on from the client.
+fn is_forwarding_header(name: &hyper::header::HeaderName) -> bool {
+    let name = name.as_str(); // always lowercase
+    name.starts_with("x-forwarded-") || name == "forwarded" || name == "x-real-ip"
+}
+
+/// Headers sent to the app: the client's headers, including the original
+/// `Host`, without any forwarding headers the client sent, plus the proxy's
+/// own `X-Forwarded-For`, `X-Real-IP`, `X-Forwarded-Proto` and
+/// `X-Forwarded-Host`. Vela is the first proxy, so `X-Forwarded-For` holds
+/// exactly one address: the peer of the TCP connection.
+fn upstream_headers(headers: &hyper::HeaderMap, peer: Peer) -> hyper::HeaderMap {
+    use hyper::header::{HOST, HeaderValue};
+
+    let mut out = hyper::HeaderMap::with_capacity(headers.len() + 4);
+    for (name, value) in headers {
+        if !is_forwarding_header(name) {
+            out.append(name.clone(), value.clone());
+        }
+    }
+
+    if let Ok(ip) = HeaderValue::from_str(&peer.ip.to_string()) {
+        out.insert("x-forwarded-for", ip.clone());
+        out.insert("x-real-ip", ip);
+    }
+    let proto = match peer.scheme {
+        Scheme::Http => "http",
+        Scheme::Https => "https",
+    };
+    out.insert("x-forwarded-proto", HeaderValue::from_static(proto));
+    if let Some(host) = headers.get(HOST) {
+        out.insert("x-forwarded-host", host.clone());
+    }
+    out
+}
+
 /// Forward a request to the upstream app based on the Host header.
 async fn forward_request(
     req: Request<Incoming>,
+    peer: Peer,
     route_table: &RouteTable,
     client: &reqwest::Client,
 ) -> Result<Response<BoxBody>, hyper::Error> {
@@ -538,7 +625,7 @@ async fn forward_request(
     // WebSocket upgrade — tunnel directly instead of using reqwest
     if is_websocket_upgrade(&req) {
         tracing::debug!(host, upstream_port, "websocket upgrade");
-        return handle_websocket_upgrade(req, upstream_port).await;
+        return handle_websocket_upgrade(req, peer, upstream_port).await;
     }
 
     let uri = format!(
@@ -560,18 +647,12 @@ async fn forward_request(
         _ => reqwest::Method::GET,
     };
 
-    let mut upstream_req = client.request(method, &uri);
-
     let (parts, body) = req.into_parts();
 
-    // Forward headers (except Host)
-    for (key, value) in &parts.headers {
-        if key != hyper::header::HOST
-            && let Ok(v) = value.to_str()
-        {
-            upstream_req = upstream_req.header(key.as_str(), v);
-        }
-    }
+    // The original Host goes upstream too, so apps generate correct URLs.
+    let mut upstream_req = client
+        .request(method, &uri)
+        .headers(upstream_headers(&parts.headers, peer));
 
     // Forward body
     let body_bytes = match http_body_util::BodyExt::collect(body).await {
@@ -687,5 +768,170 @@ mod tests {
         let all = rt.all();
         assert_eq!(all.len(), 1);
         assert_eq!(all["archipelag.io"], 10002);
+    }
+
+    fn peer(ip: &str, scheme: Scheme) -> Peer {
+        Peer::new(SocketAddr::new(ip.parse().unwrap(), 40000), scheme)
+    }
+
+    #[test]
+    fn forwarding_headers_replace_client_supplied_ones() {
+        let mut headers = hyper::HeaderMap::new();
+        headers.insert("host", "app.test".parse().unwrap());
+        headers.insert("x-forwarded-for", "6.6.6.6".parse().unwrap());
+        headers.insert("x-forwarded-proto", "https".parse().unwrap());
+        headers.insert("x-forwarded-host", "evil.test".parse().unwrap());
+        headers.insert("x-forwarded-port", "1".parse().unwrap());
+        headers.insert("x-real-ip", "6.6.6.6".parse().unwrap());
+        headers.insert("forwarded", "for=6.6.6.6".parse().unwrap());
+        headers.append("accept", "text/html".parse().unwrap());
+        headers.append("accept", "*/*".parse().unwrap());
+
+        let out = upstream_headers(&headers, peer("203.0.113.7", Scheme::Http));
+
+        assert_eq!(out["host"], "app.test");
+        assert_eq!(out["x-forwarded-for"], "203.0.113.7");
+        assert_eq!(out["x-real-ip"], "203.0.113.7");
+        assert_eq!(out["x-forwarded-proto"], "http");
+        assert_eq!(out["x-forwarded-host"], "app.test");
+        assert!(!out.contains_key("x-forwarded-port"));
+        assert!(!out.contains_key("forwarded"));
+        assert_eq!(out.get_all("x-forwarded-for").iter().count(), 1);
+        assert_eq!(out.get_all("accept").iter().count(), 2);
+    }
+
+    #[test]
+    fn forwarding_headers_for_https_and_mapped_ipv6() {
+        let mut headers = hyper::HeaderMap::new();
+        headers.insert("host", "app.test:8443".parse().unwrap());
+
+        let out = upstream_headers(&headers, peer("::ffff:198.51.100.1", Scheme::Https));
+        assert_eq!(out["x-forwarded-proto"], "https");
+        assert_eq!(out["x-forwarded-for"], "198.51.100.1");
+        assert_eq!(out["x-forwarded-host"], "app.test:8443");
+
+        let out = upstream_headers(&headers, peer("2001:db8::1", Scheme::Https));
+        assert_eq!(out["x-forwarded-for"], "2001:db8::1");
+    }
+
+    /// Upstream that answers every request with the request head it received:
+    /// as the body of a 200, or after a 101 for WebSocket upgrades.
+    async fn echo_upstream() -> u16 {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        tokio::spawn(async move {
+            loop {
+                let (mut stream, _) = listener.accept().await.unwrap();
+                tokio::spawn(async move {
+                    let head = read_head(&mut stream).await;
+                    let resp = if head.to_ascii_lowercase().contains("upgrade: websocket") {
+                        format!(
+                            "HTTP/1.1 101 Switching Protocols\r\nupgrade: websocket\r\n\
+                             connection: Upgrade\r\n\r\n{head}"
+                        )
+                    } else {
+                        format!(
+                            "HTTP/1.1 200 OK\r\ncontent-length: {}\r\n\
+                             connection: close\r\n\r\n{head}",
+                            head.len()
+                        )
+                    };
+                    stream.write_all(resp.as_bytes()).await.unwrap();
+                });
+            }
+        });
+        port
+    }
+
+    /// Read up to and including the blank line that ends an HTTP head.
+    async fn read_head(stream: &mut TcpStream) -> String {
+        let mut buf = Vec::new();
+        let mut byte = [0u8; 1];
+        while !buf.ends_with(b"\r\n\r\n") {
+            if stream.read(&mut byte).await.unwrap() == 0 {
+                break;
+            }
+            buf.push(byte[0]);
+        }
+        String::from_utf8(buf).unwrap()
+    }
+
+    /// Start the plain-HTTP proxy on an ephemeral port, routing `app.test`
+    /// to a fresh echo upstream.
+    async fn start_test_proxy() -> u16 {
+        let routes = RouteTable::new();
+        routes.set("app.test", echo_upstream().await);
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let client = reqwest::Client::builder().no_proxy().build().unwrap();
+        tokio::spawn(serve_http(
+            listener,
+            routes,
+            ChallengeStore::new(),
+            client,
+            false,
+            443,
+        ));
+        port
+    }
+
+    const SPOOFED: &str = "x-forwarded-for: 6.6.6.6\r\nx-forwarded-proto: https\r\n\
+                           x-forwarded-host: evil.test\r\nx-real-ip: 6.6.6.6\r\n";
+
+    /// Lowercased request head as the upstream saw it.
+    fn assert_forwarded(upstream_head: &str) {
+        let head = upstream_head.to_ascii_lowercase();
+        assert!(head.contains("\r\nhost: app.test\r\n"), "{head}");
+        assert!(
+            head.contains("\r\nx-forwarded-for: 127.0.0.1\r\n"),
+            "{head}"
+        );
+        assert!(head.contains("\r\nx-real-ip: 127.0.0.1\r\n"), "{head}");
+        assert!(head.contains("\r\nx-forwarded-proto: http\r\n"), "{head}");
+        assert!(
+            head.contains("\r\nx-forwarded-host: app.test\r\n"),
+            "{head}"
+        );
+        assert!(!head.contains("6.6.6.6"), "{head}");
+        assert!(!head.contains("evil.test"), "{head}");
+    }
+
+    #[tokio::test]
+    async fn proxy_sends_forwarding_headers_upstream() {
+        let port = start_test_proxy().await;
+        let mut stream = TcpStream::connect(("127.0.0.1", port)).await.unwrap();
+        let req = format!(
+            "GET /hello?x=1 HTTP/1.1\r\nhost: app.test\r\n{SPOOFED}connection: close\r\n\r\n"
+        );
+        stream.write_all(req.as_bytes()).await.unwrap();
+
+        let mut resp = String::new();
+        stream.read_to_string(&mut resp).await.unwrap();
+        assert!(resp.starts_with("HTTP/1.1 200"), "{resp}");
+        let (_, upstream_head) = resp.split_once("\r\n\r\n").unwrap();
+        assert!(upstream_head.starts_with("GET /hello?x=1 HTTP/1.1\r\n"));
+        assert_forwarded(upstream_head);
+    }
+
+    #[tokio::test]
+    async fn websocket_upgrade_sends_forwarding_headers_upstream() {
+        let port = start_test_proxy().await;
+        let mut stream = TcpStream::connect(("127.0.0.1", port)).await.unwrap();
+        let req = format!(
+            "GET /live/websocket HTTP/1.1\r\nhost: app.test\r\n{SPOOFED}\
+             connection: Upgrade\r\nupgrade: websocket\r\n\
+             sec-websocket-version: 13\r\nsec-websocket-key: dGhlIHNhbXBsZSBub25jZQ==\r\n\r\n"
+        );
+        stream.write_all(req.as_bytes()).await.unwrap();
+
+        let response_head = read_head(&mut stream).await;
+        assert!(response_head.starts_with("HTTP/1.1 101"), "{response_head}");
+        // The tunnel then carries the upstream's echo of the request head.
+        let upstream_head =
+            tokio::time::timeout(std::time::Duration::from_secs(5), read_head(&mut stream))
+                .await
+                .unwrap();
+        assert!(upstream_head.starts_with("GET /live/websocket HTTP/1.1\r\n"));
+        assert_forwarded(&upstream_head);
     }
 }

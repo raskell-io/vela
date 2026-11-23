@@ -50,8 +50,10 @@ Key points:
 ## Set Secrets
 
 ```bash
-vela secret set my-app SECRET_KEY_BASE=$(mix phx.gen.secret)
+mix phx.gen.secret | vela secret set my-app SECRET_KEY_BASE
 ```
+
+The value goes over stdin, so it never appears in a command line on your laptop or the server.
 
 ## Deploy
 
@@ -200,6 +202,29 @@ MIX_ENV = "prod"
 With remote builds, you don't pass an artifact — just run `vela deploy`. Source is uploaded via `git archive` and built on the server.
 
 This is useful when you don't have the BEAM installed locally or when the server architecture differs from your laptop.
+
+## Client IP and Scheme
+
+The Vela proxy sends the original `Host` plus `X-Forwarded-For`, `X-Real-IP`, `X-Forwarded-Proto` and `X-Forwarded-Host`, and drops any of these the client sent (see [Architecture](architecture.md#forwarding-headers)). To use them:
+
+```elixir
+# lib/my_app_web/endpoint.ex, before Plug.Session and your router
+plug Plug.RewriteOn, [:x_forwarded_proto, :x_forwarded_host]
+plug RemoteIp   # {:remote_ip, "~> 1.2"}; conn.remote_ip becomes the client
+```
+
+Behind Cloudflare, use `plug RemoteIp, headers: ["cf-connecting-ip"]` instead (see [Cloudflare](cloudflare.md#real-ip-headers)).
+
+## Many SQLite Files
+
+Apps inherit the daemon's open-file limit, 65536 by default. If you keep many databases open (one per tenant, say), raise it in `/etc/vela/server.toml`, then run `sudo vela setup` and `sudo systemctl restart vela`:
+
+```toml
+[limits]
+nofile = 131072
+```
+
+Vela's scheduled backup copies `data/` while the app runs and cannot checkpoint SQLCipher files. For data like that, set `[backup] app_data = false` in `Vela.toml` and back up from inside the app (see [Configuration](configuration.md#limits-of-the-app-data-backup)).
 
 ## Tips
 

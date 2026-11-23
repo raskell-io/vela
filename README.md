@@ -155,7 +155,7 @@ databases = ["my_app_prod"]
 | `vela status [--json]` | Show running apps (with live health, PID, uptime) |
 | `vela logs <app> [-f]` | Tail app logs |
 | `vela rollback [<app>]` | Roll back to previous release |
-| `vela secret set <app> KEY=VALUE` | Set a secret |
+| `vela secret set <app> KEY` | Set a secret (value read from stdin) |
 | `vela secret list <app>` | List secret keys |
 | `vela secret remove <app> KEY` | Remove a secret |
 | `vela backup` | Trigger a manual backup |
@@ -221,6 +221,8 @@ All core functionality is built, tested, and working:
 - [x] Remote build support (git archive upload, build on server)
 - [x] Machine-readable status (`vela status --json` with live health probes, PID, uptime)
 - [x] WebSocket proxying (upgrade passthrough, bidirectional tunnel)
+- [x] Forwarding headers for apps (`X-Forwarded-For`, `X-Forwarded-Proto`, `X-Forwarded-Host`, `X-Real-IP`, original `Host`)
+- [x] File-descriptor limit for the daemon and its apps (`[limits] nofile`, default 65536)
 - [x] mTLS client verification (`client_ca`, e.g. Cloudflare Authenticated Origin Pulls)
 - [x] Generic sidecar services (any command, e.g. Meilisearch or Redis: supervised, health-checked, env exports)
 

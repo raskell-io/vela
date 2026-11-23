@@ -140,9 +140,11 @@ Recommended baseline:
 
 ## Real IP Headers
 
-When Cloudflare proxies requests, your app sees Cloudflare's IP as the client IP. The real client IP is in the `CF-Connecting-IP` header (and `X-Forwarded-For`).
+When Cloudflare proxies requests, the TCP peer Vela sees is a Cloudflare edge server. Vela replaces any incoming `X-Forwarded-For` and `X-Real-IP` with that peer address, so in your app they hold Cloudflare's IP, not the visitor's. `X-Forwarded-Proto` is still right (`https` on the origin listener).
 
-If your app needs the real client IP (for logging, rate limiting, etc.), read from `CF-Connecting-IP`.
+The visitor's IP is in the `CF-Connecting-IP` header, which Vela passes through. Read it for logging and rate limiting, for example with `remote_ip` in Phoenix: `plug RemoteIp, headers: ["cf-connecting-ip"]`.
+
+Trust `CF-Connecting-IP` only when nothing but Cloudflare can reach the origin (Authenticated Origin Pulls or the firewall rules above). Otherwise anyone can send the header straight to your server.
 
 ## Caching
 

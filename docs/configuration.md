@@ -26,9 +26,14 @@ DATABASE_PATH = "${data_dir}/my-app.db"
 RUST_LOG = "info"
 
 [resources]
-memory = "512M"           # Memory limit (future)
-cpu_weight = 100          # CPU weight, relative (future)
+memory = "512M"           # Memory limit (parsed, not enforced yet)
+cpu_weight = 100          # CPU weight, relative (parsed, not enforced yet)
+
+[backup]
+app_data = true           # Include data/ in the server's scheduled backups (default: true)
 ```
+
+`[resources]` is read but has no effect yet; cgroups v2 limits are planned for 0.7 (see the [roadmap](roadmap.md)). The open-file limit is server-wide: see [`[limits]`](#limits) in server.toml.
 
 ### App Types
 
@@ -48,7 +53,7 @@ cpu_weight = 100          # CPU weight, relative (future)
 
 **`post_deploy`** — Runs after the health check passes and traffic switches to the new instance. Failures are logged but do not roll back the deploy. Use for cache warming, notifications, etc.
 
-Both hooks run with the same environment variables as the app (secrets, manifest env, `PORT`, `VELA_DATA_DIR`).
+Both hooks run with the same environment variables as the app (secrets, manifest env with `${data_dir}` expanded, `VELA_DATA_DIR`; `post_deploy` also gets `PORT`). They run from the `sudo vela` session of the deploy, not under `vela.service`, so they get that session's limits, not `[limits] nofile`.
 
 ### Manifest Env Persistence
 
@@ -62,6 +67,8 @@ Values in `[env]` support these variables:
 |----------|------------|
 | `${data_dir}` | `/var/vela/apps/<name>/data` (persistent directory) |
 | `${secret:KEY}` | The value of secret `KEY` (set via `vela secret set`) |
+
+Both expand the same way for the app and for its `pre_start` and `post_deploy` hooks.
 
 ## server.toml (Server Config)
 
@@ -80,9 +87,16 @@ staging = false                   # Use LE staging environment (for testing)
 # cert = "/etc/vela/tls/origin.pem"       # Static cert instead of ACME
 # key = "/etc/vela/tls/origin-key.pem"
 # client_ca = "/etc/vela/tls/client-ca.pem" # Require client certs signed by this CA (mTLS)
+
+[limits]
+nofile = 65536            # Open files per process (default: 65536)
 ```
 
 When `client_ca` is set, the HTTPS listener rejects any connection that doesn't present a client certificate signed by that CA. Use it for [Cloudflare Authenticated Origin Pulls](cloudflare.md#authenticated-origin-pulls-mtls) so only Cloudflare can reach your origin.
+
+### Limits
+
+`nofile` becomes `LimitNOFILE` in the systemd unit that `vela setup` writes. The daemon and every app and service it starts inherit it: the proxy needs two descriptors per proxied connection, and an app with many SQLite files needs one or more per open database. After changing it, run `sudo vela setup` again and `sudo systemctl restart vela` (apps restart with the daemon). Without systemd, set the limit in whatever starts `vela serve`.
 
 ### Config Path
 
@@ -111,8 +125,11 @@ If no server config file exists, Vela uses sensible defaults:
 Secrets are stored on the server, not in your repo. Manage them with:
 
 ```bash
-# Set a secret
-vela secret set my-app SECRET_KEY_BASE=supersecretvalue
+# Set a secret: type the value at the prompt (not echoed) ...
+vela secret set my-app SECRET_KEY_BASE
+
+# ... or pipe it in
+mix phx.gen.secret | vela secret set my-app SECRET_KEY_BASE
 
 # List secrets (shows keys only, not values)
 vela secret list my-app
@@ -120,6 +137,8 @@ vela secret list my-app
 # Remove a secret
 vela secret remove my-app SECRET_KEY_BASE
 ```
+
+The value travels over the SSH connection's stdin, never on a command line, so it does not show up in `ps` or in the sudo log on the server. One trailing newline is dropped; values must be a single line. `vela secret set my-app KEY=VALUE` still works, but leaves the value in your shell history.
 
 Secrets are injected as environment variables when your app starts. Reference them in `Vela.toml` with `${secret:KEY}`.
 
@@ -233,7 +252,7 @@ MEILI_URL = "http://127.0.0.1:7700"
 | `restart` | What to do when the process exits |
 
 - `${data_dir}` expands to `/var/vela/services/<name>/data`, which persists across deploys and is the service's working directory.
-- `${secret:KEY}` expands to the app's secret `KEY` (`vela secret set <app> KEY=VALUE`), so keys stay out of `Vela.toml`.
+- `${secret:KEY}` expands to the app's secret `KEY` (`vela secret set <app> KEY`), so keys stay out of `Vela.toml`.
 - The service starts before your app on every deploy. If its spec changed, it is restarted first; if it fails to start or fails its health check, the deploy fails and the running app stays.
 - Vela restarts crashed services according to `restart`, restores them when the daemon starts, and stops them (SIGTERM, then SIGKILL after 10s) when it shuts down.
 - `vela status` lists services with their pid, uptime and restart count. Logs go to `/var/vela/services/<name>/service.log`.
@@ -273,6 +292,16 @@ secrets = true      # Back up secrets.env files (default: true)
 postgres = true     # Back up Postgres databases via pg_dump (default: true)
 ```
 
+### Limits of the app data backup
+
+The data copy is a convenience, not a database backup:
+
+- A database written during the copy can be captured half-written. Nothing pauses the app.
+- Only top-level `*.db` files are checkpointed, and only if the `sqlite3` CLI is installed. Databases in subdirectories or with other extensions are copied as they are, WAL files included.
+- `sqlite3` cannot open SQLCipher files, so encrypted databases are never checkpointed (the failure is silent).
+
+If your app keeps important SQLite data, especially many files or SQLCipher, set `[backup] app_data = false` in its `Vela.toml` and back the data up from inside the app (SQLite's backup API, `VACUUM INTO`, or `sqlcipher_export`), for example as a `post_deploy` hook or a scheduled task. Secrets and `app.toml` are still backed up.
+
 ### Destinations
 
 **Local directory** — Backups are copied to the specified path. Old backups are deleted when count exceeds `retain`.
@@ -281,7 +310,7 @@ postgres = true     # Back up Postgres databases via pg_dump (default: true)
 
 ### What Gets Backed Up
 
-- **App data**: Persistent data directories (`/var/vela/apps/<app>/data/`). SQLite WAL files are checkpointed before copy for consistency.
+- **App data**: Persistent data directories (`/var/vela/apps/<app>/data/`), copied file by file while the app runs. Before the copy, Vela runs `sqlite3 <file> 'PRAGMA wal_checkpoint(TRUNCATE)'` on top-level `*.db` files that have a WAL. Skip an app with `[backup] app_data = false` in its `Vela.toml`.
 - **Secrets**: `secrets.env` and `app.toml` config for each app.
 - **Postgres**: `pg_dump` of each provisioned database (gzip compressed).
 

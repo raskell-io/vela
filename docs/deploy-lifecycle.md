@@ -137,7 +137,7 @@ post_deploy = "curl -X POST https://hooks.slack.com/..."
 
 If the hook fails, the failure is logged but the deploy is not rolled back (traffic already switched).
 
-Both hooks run with the same environment variables as the app (secrets, manifest env, `PORT`, `VELA_DATA_DIR`) and use the release directory as the working directory.
+Both hooks run with the same environment variables as the app (secrets, manifest env with `${data_dir}` expanded, `VELA_DATA_DIR`; `post_deploy` also gets `PORT`) and use the release directory as the working directory.
 
 ## Rollback
 

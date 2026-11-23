@@ -347,7 +347,7 @@ async fn restore_apps(
 
         // Same environment as a deploy: manifest env, secrets, service exports
         let secrets = state.get_secrets(&app.name)?;
-        let mut env_vars = app_env(&app.env, &secrets);
+        let mut env_vars = app_env(&app.env, &secrets, &data_dir);
         match resolve_service_secrets(&app.services, &secrets) {
             Ok(services) => {
                 let mut sm = service_manager.lock().await;
@@ -624,9 +624,9 @@ pub fn internal_deploy(args: InternalDeployArgs) -> Result<()> {
     let data_dir = deploy::ensure_data_dir(&config.apps_dir(), app_name)?;
     sandbox::prepare_sandbox(app_name, &release_dir, &data_dir)?;
 
-    // Collect env vars (manifest env + secrets)
+    // Collect env vars (manifest env + secrets), the same for hooks and app
     let secrets = state.get_secrets(app_name)?;
-    let env_vars = app_env(&manifest.env, &secrets);
+    let env_vars = app_env(&manifest.env, &secrets, &data_dir);
 
     // Run pre_start hook if configured
     if let Some(ref pre_start) = manifest.deploy.pre_start {
@@ -732,13 +732,15 @@ pub fn internal_deploy(args: InternalDeployArgs) -> Result<()> {
     })
 }
 
-/// Environment for an app process, the same for deploy, rollback and restore:
-/// the manifest `[env]` with `${secret:KEY}` resolved, then every secret whose
-/// key the manifest does not set. Service exports are added after this, only
-/// for keys still unset. Sorted by key so restarts are deterministic.
+/// Environment for an app process and its deploy hooks, the same for deploy,
+/// rollback and restore: the manifest `[env]` with `${secret:KEY}` resolved,
+/// then every secret whose key the manifest does not set, all with
+/// `${data_dir}` expanded. Service exports are added after this, only for keys
+/// still unset. Sorted by key so restarts are deterministic.
 fn app_env(
     env: &std::collections::HashMap<String, String>,
     secrets: &[(String, String)],
+    data_dir: &Path,
 ) -> Vec<(String, String)> {
     let mut vars: Vec<(String, String)> = env
         .iter()
@@ -752,6 +754,10 @@ fn app_env(
         .collect();
     vars.sort();
     add_missing_env(&mut vars, secrets.iter().cloned());
+    let data_dir = data_dir.to_string_lossy();
+    for (_, value) in &mut vars {
+        *value = value.replace("${data_dir}", &data_dir);
+    }
     vars
 }
 
@@ -839,8 +845,8 @@ pub fn internal_rollback(args: InternalRollbackArgs) -> Result<()> {
                 binary_name: binary_name.to_string(),
                 app_type: app.app_type.clone(),
                 strategy: app.deploy_strategy.clone(),
-                data_dir,
-                env_vars: app_env(&app.env, &secrets),
+                data_dir: data_dir.clone(),
+                env_vars: app_env(&app.env, &secrets, &data_dir),
                 health_path: app.health_path.clone(),
                 drain_seconds: app.drain_seconds,
                 domain: app.domain.clone(),
@@ -1019,7 +1025,7 @@ WantedBy=multi-user.target
 }
 
 #[cfg(test)]
-mod env_tests {
+mod tests {
     use super::*;
     use std::collections::HashMap;
 
@@ -1039,7 +1045,7 @@ mod env_tests {
             ),
             ("API_KEY".to_string(), "from-manifest".to_string()),
         ]);
-        let vars = app_env(&env, &secrets());
+        let vars = app_env(&env, &secrets(), Path::new("/d"));
         assert_eq!(
             vars,
             vec![
@@ -1053,7 +1059,7 @@ mod env_tests {
     #[test]
     fn service_exports_only_fill_unset_keys() {
         let env = HashMap::from([("DATABASE_URL".to_string(), "mine".to_string())]);
-        let mut vars = app_env(&env, &[]);
+        let mut vars = app_env(&env, &[], Path::new("/d"));
         add_missing_env(
             &mut vars,
             vec![
@@ -1063,6 +1069,29 @@ mod env_tests {
         );
         assert_eq!(vars[0].1, "mine");
         assert_eq!(vars[1].0, "NATS_URL");
+    }
+
+    #[test]
+    fn data_dir_is_expanded_for_app_and_hooks() {
+        let env = HashMap::from([(
+            "DATABASE_PATH".to_string(),
+            "${data_dir}/app.db".to_string(),
+        )]);
+        let secrets = vec![("BACKUP_DIR".to_string(), "${data_dir}/bak".to_string())];
+        let vars = app_env(&env, &secrets, Path::new("/var/vela/apps/app/data"));
+        assert_eq!(
+            vars,
+            vec![
+                (
+                    "DATABASE_PATH".to_string(),
+                    "/var/vela/apps/app/data/app.db".to_string()
+                ),
+                (
+                    "BACKUP_DIR".to_string(),
+                    "/var/vela/apps/app/data/bak".to_string()
+                ),
+            ]
+        );
     }
 
     #[test]

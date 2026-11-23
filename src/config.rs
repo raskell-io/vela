@@ -164,6 +164,26 @@ pub struct ServerConfig {
 
     #[serde(default)]
     pub backup: Option<BackupConfig>,
+
+    #[serde(default)]
+    pub limits: LimitsConfig,
+}
+
+/// Process limits written into the systemd unit by `vela setup`. The daemon
+/// and every app and service it starts inherit them.
+#[derive(Debug, Deserialize, Serialize)]
+pub struct LimitsConfig {
+    /// Open file descriptors per process (`LimitNOFILE`).
+    #[serde(default = "default_nofile")]
+    pub nofile: u64,
+}
+
+impl Default for LimitsConfig {
+    fn default() -> Self {
+        Self {
+            nofile: default_nofile(),
+        }
+    }
 }
 
 /// Backup configuration for scheduled backups.
@@ -216,6 +236,7 @@ impl Default for ServerConfig {
             proxy: ProxyConfig::default(),
             tls: TlsConfig::default(),
             backup: None,
+            limits: LimitsConfig::default(),
         }
     }
 }
@@ -343,6 +364,10 @@ fn default_true() -> bool {
     true
 }
 
+fn default_nofile() -> u64 {
+    65536
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -413,6 +438,13 @@ domain = "test.com"
         assert_eq!(config.data_dir, PathBuf::from("/var/vela"));
         assert_eq!(config.proxy.http_port, 80);
         assert_eq!(config.proxy.https_port, 443);
+        assert_eq!(config.limits.nofile, 65536);
+    }
+
+    #[test]
+    fn parse_server_config_with_limits() {
+        let config: ServerConfig = toml::from_str("[limits]\nnofile = 131072").unwrap();
+        assert_eq!(config.limits.nofile, 131072);
     }
 
     #[test]

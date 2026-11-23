@@ -999,33 +999,8 @@ pub fn internal_backup(args: InternalBackupArgs) -> Result<()> {
 /// Generate and install a systemd service file for `vela serve`.
 pub fn setup(args: SetupArgs) -> Result<()> {
     let vela_bin = std::env::current_exe().context("failed to determine vela binary path")?;
-    let vela_bin = vela_bin.display();
-    let config_path = args.config.display();
-
-    let unit = format!(
-        r#"[Unit]
-Description=Vela deployment server
-After=network.target
-
-[Service]
-Type=simple
-ExecStart={vela_bin} serve --config {config_path}
-ExecReload=/bin/kill -HUP $MAINPID
-Restart=always
-RestartSec=5
-Environment=RUST_LOG=info
-
-# Hardening
-NoNewPrivileges=true
-ProtectSystem=strict
-ProtectHome=true
-ReadWritePaths=/var/vela
-PrivateTmp=true
-
-[Install]
-WantedBy=multi-user.target
-"#
-    );
+    let config = ServerConfig::load(&args.config)?;
+    let unit = systemd_unit(&vela_bin, &args.config, &config);
 
     let service_path = Path::new("/etc/systemd/system/vela.service");
 
@@ -1048,6 +1023,40 @@ WantedBy=multi-user.target
     }
 
     Ok(())
+}
+
+/// The systemd unit for `vela serve`.
+fn systemd_unit(vela_bin: &Path, config_path: &Path, config: &ServerConfig) -> String {
+    let vela_bin = vela_bin.display();
+    let config_path = config_path.display();
+    let nofile = config.limits.nofile;
+
+    format!(
+        r#"[Unit]
+Description=Vela deployment server
+After=network.target
+
+[Service]
+Type=simple
+ExecStart={vela_bin} serve --config {config_path}
+ExecReload=/bin/kill -HUP $MAINPID
+Restart=always
+RestartSec=5
+Environment=RUST_LOG=info
+# Apps and services are children of vela and inherit this limit
+LimitNOFILE={nofile}
+
+# Hardening
+NoNewPrivileges=true
+ProtectSystem=strict
+ProtectHome=true
+ReadWritePaths=/var/vela
+PrivateTmp=true
+
+[Install]
+WantedBy=multi-user.target
+"#
+    )
 }
 
 #[cfg(test)]
@@ -1125,6 +1134,24 @@ mod tests {
         assert_eq!(secret_value_from_stdin("v=1\n").unwrap(), "v=1");
         assert_eq!(secret_value_from_stdin("v\r\n").unwrap(), "v");
         assert!(secret_value_from_stdin("").is_err());
+    }
+
+    #[test]
+    fn systemd_unit_sets_nofile_limit() {
+        let mut config = ServerConfig::default();
+        let unit = systemd_unit(
+            Path::new("/usr/local/bin/vela"),
+            Path::new("/etc/vela/server.toml"),
+            &config,
+        );
+        assert!(unit.contains("\nLimitNOFILE=65536\n"), "{unit}");
+        assert!(
+            unit.contains("\nExecStart=/usr/local/bin/vela serve --config /etc/vela/server.toml\n")
+        );
+
+        config.limits.nofile = 131072;
+        let unit = systemd_unit(Path::new("/v"), Path::new("/c"), &config);
+        assert!(unit.contains("\nLimitNOFILE=131072\n"));
     }
 
     #[test]

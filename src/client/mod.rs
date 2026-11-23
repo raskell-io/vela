@@ -1,6 +1,7 @@
 mod ssh;
 
 use anyhow::{Context, Result};
+use std::io::{IsTerminal, Read};
 use std::path::Path;
 
 use crate::cli::{
@@ -158,16 +159,21 @@ pub fn secret(args: SecretArgs) -> Result<()> {
     match args.action {
         SecretAction::Set {
             app,
-            pair,
+            key,
             server,
             manifest,
         } => {
             check_secret_app_arg(&app)?;
-            if !pair.contains('=') {
-                anyhow::bail!("expected KEY=VALUE, got '{pair}'");
-            }
+            let (key, value) = match key.split_once('=') {
+                Some((key, value)) => (key.to_string(), value.to_string()),
+                None => {
+                    let value = read_secret_value(&key)?;
+                    (key, value)
+                }
+            };
             let server = resolve_server(server, &manifest)?;
-            ssh::run_vela(&server, &["_secret", "set", &app, &pair])?;
+            // The value goes over stdin: sudo logs the command line.
+            ssh::run_vela_with_input(&server, &["_secret", "set", &app, &key], value.as_bytes())?;
         }
         SecretAction::List {
             app,
@@ -195,9 +201,43 @@ pub fn secret(args: SecretArgs) -> Result<()> {
 /// Catch a missing app name (`vela secret set KEY=VALUE ...`) before connecting.
 fn check_secret_app_arg(app: &str) -> Result<()> {
     if app.contains('=') {
-        anyhow::bail!("'{app}' is not an app name; usage: vela secret set <app> KEY=VALUE");
+        anyhow::bail!("'{app}' is not an app name; usage: vela secret set <app> KEY");
     }
     Ok(())
+}
+
+/// Read a secret value from stdin: one line typed at a prompt with echo off,
+/// or everything piped in.
+fn read_secret_value(key: &str) -> Result<String> {
+    let stdin = std::io::stdin();
+    let mut input = String::new();
+    if stdin.is_terminal() {
+        eprint!("value for {key}: ");
+        let _ = std::process::Command::new("stty").arg("-echo").status();
+        let read = stdin.read_line(&mut input);
+        let _ = std::process::Command::new("stty").arg("echo").status();
+        eprintln!();
+        read.context("failed to read secret value")?;
+    } else {
+        stdin
+            .lock()
+            .read_to_string(&mut input)
+            .context("failed to read secret value from stdin")?;
+    }
+    parse_secret_value(key, &input)
+}
+
+/// One line without its line ending; empty and multi-line values are refused.
+fn parse_secret_value(key: &str, input: &str) -> Result<String> {
+    let value = input.strip_suffix('\n').unwrap_or(input);
+    let value = value.strip_suffix('\r').unwrap_or(value);
+    if value.is_empty() {
+        anyhow::bail!("no value for {key} on stdin (use {key}= to set an empty value)");
+    }
+    if value.contains(['\n', '\r']) {
+        anyhow::bail!("secret value for {key} must be a single line");
+    }
+    Ok(value.to_string())
 }
 
 pub fn backup(args: BackupArgs) -> Result<()> {
@@ -226,5 +266,20 @@ mod tests {
     fn secret_app_arg_rejects_key_value_pair() {
         assert!(check_secret_app_arg("SECRET_KEY_BASE=abc").is_err());
         assert!(check_secret_app_arg("cyanea").is_ok());
+    }
+
+    #[test]
+    fn secret_value_strips_one_line_ending() {
+        assert_eq!(parse_secret_value("K", "s3cr=t\n").unwrap(), "s3cr=t");
+        assert_eq!(parse_secret_value("K", "s3cr3t\r\n").unwrap(), "s3cr3t");
+        assert_eq!(parse_secret_value("K", "s3cr3t").unwrap(), "s3cr3t");
+        assert_eq!(parse_secret_value("K", " pad ").unwrap(), " pad ");
+    }
+
+    #[test]
+    fn secret_value_rejects_empty_and_multi_line() {
+        assert!(parse_secret_value("K", "").is_err());
+        assert!(parse_secret_value("K", "\n").is_err());
+        assert!(parse_secret_value("K", "a\nb\n").is_err());
     }
 }

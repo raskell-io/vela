@@ -870,13 +870,29 @@ pub fn internal_rollback(args: InternalRollbackArgs) -> Result<()> {
 /// Internal secret management — called by the client over SSH.
 pub fn internal_secret(args: InternalSecretArgs) -> Result<()> {
     match args.action {
-        InternalSecretAction::Set { app, pair, config } => {
+        InternalSecretAction::Set { app, key, config } => {
             let config = ServerConfig::load(&config)?;
             let state = state::ServerState::open(&config)?;
 
-            let (key, value) = pair.split_once('=').context("expected KEY=VALUE format")?;
+            let (key, value) = match key.split_once('=') {
+                // Older clients send KEY=VALUE as an argument.
+                Some((key, value)) => {
+                    eprintln!(
+                        "warning: the value of {key} was passed on the command line, \
+                         which sudo logs; upgrade the vela client and rotate this secret"
+                    );
+                    (key.to_string(), value.to_string())
+                }
+                None => {
+                    let mut input = String::new();
+                    std::io::stdin()
+                        .read_to_string(&mut input)
+                        .context("failed to read secret value from stdin")?;
+                    (key, secret_value_from_stdin(&input)?)
+                }
+            };
 
-            state.set_secret(&app, key, value)?;
+            state.set_secret(&app, &key, &value)?;
             println!("set secret {key} for {app}");
         }
         InternalSecretAction::List { app, config } => {
@@ -904,6 +920,16 @@ pub fn internal_secret(args: InternalSecretArgs) -> Result<()> {
         }
     }
     Ok(())
+}
+
+/// The secret value piped to `_secret set`, without its trailing line ending.
+fn secret_value_from_stdin(input: &str) -> Result<String> {
+    let value = input.strip_suffix('\n').unwrap_or(input);
+    let value = value.strip_suffix('\r').unwrap_or(value);
+    if value.is_empty() {
+        anyhow::bail!("no secret value on stdin");
+    }
+    Ok(value.to_string())
 }
 
 /// Internal logs command — called by the client over SSH.
@@ -1092,6 +1118,13 @@ mod tests {
                 ),
             ]
         );
+    }
+
+    #[test]
+    fn secret_value_from_stdin_drops_line_ending() {
+        assert_eq!(secret_value_from_stdin("v=1\n").unwrap(), "v=1");
+        assert_eq!(secret_value_from_stdin("v\r\n").unwrap(), "v");
+        assert!(secret_value_from_stdin("").is_err());
     }
 
     #[test]

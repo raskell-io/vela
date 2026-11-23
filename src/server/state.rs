@@ -57,7 +57,7 @@ pub fn validate_app_name(name: &str) -> Result<()> {
     if name.contains('=') {
         anyhow::bail!(
             "invalid app name '{name}': looks like a KEY=VALUE pair \
-             (usage: vela secret set <app> KEY=VALUE)"
+             (usage: vela secret set <app> KEY)"
         );
     }
     let unsafe_name = name.is_empty()
@@ -328,7 +328,7 @@ impl ServerState {
         // so a misplaced KEY=VALUE or env-style key does not become an app.
         if !self.app_dir(app_name).is_dir() && !is_new_app_name(app_name) {
             anyhow::bail!(
-                "no app named '{app_name}' (usage: vela secret set <app> KEY=VALUE); \
+                "no app named '{app_name}' (usage: vela secret set <app> KEY); \
                  new app names must be lowercase letters, digits, '-', '_' or '.'"
             );
         }

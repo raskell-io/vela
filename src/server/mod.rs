@@ -615,6 +615,7 @@ pub fn internal_deploy(args: InternalDeployArgs) -> Result<()> {
         manifest.env.clone(),
     )?;
     state.set_app_services(app_name, manifest.services.clone())?;
+    state.set_app_backup_data(app_name, manifest.backup.app_data)?;
 
     // Generate release ID and extract
     let release_id = deploy::generate_release_id();

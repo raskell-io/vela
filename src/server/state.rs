@@ -23,6 +23,13 @@ pub struct AppConfig {
     /// rollbacks can rebuild the same environment as a deploy.
     #[serde(default, skip_serializing_if = "HashMap::is_empty")]
     pub services: HashMap<String, toml::Value>,
+    /// Manifest `[backup] app_data`: whether scheduled backups copy `data/`.
+    #[serde(default = "default_true")]
+    pub backup_app_data: bool,
+}
+
+fn default_true() -> bool {
+    true
 }
 
 /// Runtime info derived from the filesystem.
@@ -184,6 +191,7 @@ impl ServerState {
             drain_seconds,
             env,
             services: HashMap::new(),
+            backup_app_data: true,
         };
 
         let toml_str = toml::to_string_pretty(&config).context("failed to serialize app config")?;
@@ -200,6 +208,15 @@ impl ServerState {
     ) -> Result<()> {
         let mut config = self.load_app_config(name)?;
         config.services = services;
+        let toml_str = toml::to_string_pretty(&config).context("failed to serialize app config")?;
+        std::fs::write(self.app_config_path(name), toml_str)?;
+        Ok(())
+    }
+
+    /// Record the manifest's `[backup] app_data` (call after `register_app`).
+    pub fn set_app_backup_data(&self, name: &str, app_data: bool) -> Result<()> {
+        let mut config = self.load_app_config(name)?;
+        config.backup_app_data = app_data;
         let toml_str = toml::to_string_pretty(&config).context("failed to serialize app config")?;
         std::fs::write(self.app_config_path(name), toml_str)?;
         Ok(())
@@ -601,6 +618,35 @@ mod tests {
         state.set_app_services("myapp", services).unwrap();
         let app = state.get_app("myapp").unwrap().unwrap();
         assert!(app.services.contains_key("postgres"));
+    }
+
+    #[test]
+    fn backup_app_data_defaults_on_and_round_trips() {
+        let (dir, state) = test_state();
+        state
+            .register_app(
+                "myapp",
+                "myapp.com",
+                "binary",
+                None,
+                None,
+                "blue-green",
+                5,
+                HashMap::new(),
+            )
+            .unwrap();
+        assert!(state.get_app("myapp").unwrap().unwrap().backup_app_data);
+
+        state.set_app_backup_data("myapp", false).unwrap();
+        assert!(!state.get_app("myapp").unwrap().unwrap().backup_app_data);
+
+        // app.toml written by an older vela has no such key: back it up.
+        let path = dir.path().join("apps/myapp/app.toml");
+        let old = std::fs::read_to_string(&path)
+            .unwrap()
+            .replace("backup_app_data = false\n", "");
+        std::fs::write(&path, old).unwrap();
+        assert!(state.get_app("myapp").unwrap().unwrap().backup_app_data);
     }
 
     #[test]

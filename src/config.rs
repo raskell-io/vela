@@ -16,6 +16,23 @@ pub struct Manifest {
     pub services: HashMap<String, toml::Value>,
     #[serde(default)]
     pub build: Option<BuildConfig>,
+    #[serde(default)]
+    pub backup: AppBackupConfig,
+}
+
+/// Per-app switches for the server's scheduled backups.
+#[derive(Debug, Deserialize, Serialize)]
+pub struct AppBackupConfig {
+    /// Copy the app's data directory. Turn off for data the copy cannot
+    /// capture safely (e.g. SQLCipher files) and back it up yourself.
+    #[serde(default = "default_true")]
+    pub app_data: bool,
+}
+
+impl Default for AppBackupConfig {
+    fn default() -> Self {
+        Self { app_data: true }
+    }
 }
 
 #[derive(Debug, Deserialize, Serialize)]
@@ -384,6 +401,16 @@ domain = "cyanea.bio"
         assert_eq!(manifest.app.domain, "cyanea.bio");
         assert_eq!(manifest.deploy.r#type, AppType::Binary);
         assert_eq!(manifest.deploy.strategy, DeployStrategy::BlueGreen);
+        assert!(manifest.backup.app_data);
+    }
+
+    #[test]
+    fn parse_manifest_with_backup_opt_out() {
+        let manifest = Manifest::from_toml_str(
+            "[app]\nname = \"a\"\ndomain = \"a.test\"\n[backup]\napp_data = false",
+        )
+        .unwrap();
+        assert!(!manifest.backup.app_data);
     }
 
     #[test]

@@ -98,6 +98,9 @@ jobs:
     name: Create Release
     needs: [build-linux, build-macos]
     runs-on: ubuntu-latest
+    permissions:
+      contents: write
+      id-token: write  # keyless cosign signing (Sigstore OIDC)
     steps:
       - uses: actions/checkout@v7
 
@@ -116,6 +119,16 @@ jobs:
           done
           sed -i 's|release/||' release/checksums.txt
 
+      # Each binary gets a Sigstore bundle; install.sh checks it when cosign is installed.
+      - name: Install cosign
+        uses: sigstore/cosign-installer@v3
+
+      - name: Sign release assets
+        run: |
+          for f in release/vela-*; do
+            cosign sign-blob --yes "$f" --bundle "$f.bundle"
+          done
+
       - name: Create GitHub Release
         uses: softprops/action-gh-release@v3
         with:
@@ -125,4 +138,5 @@ jobs:
             release/vela-linux-arm64
             release/vela-darwin-amd64
             release/vela-darwin-arm64
+            release/vela-*.bundle
             release/checksums.txt

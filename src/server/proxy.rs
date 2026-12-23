@@ -148,7 +148,35 @@ use hyper_util::rt::TokioIo;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::{TcpListener, TcpStream};
 
-type BoxBody = http_body_util::Full<hyper::body::Bytes>;
+/// Response body sent to clients: either a fixed body from the proxy itself or
+/// the upstream's body, passed on frame by frame as it arrives.
+type BoxBody = http_body_util::combinators::UnsyncBoxBody<hyper::body::Bytes, std::io::Error>;
+
+/// A fixed response body.
+fn full(bytes: impl Into<hyper::body::Bytes>) -> BoxBody {
+    use http_body_util::BodyExt;
+    http_body_util::Full::new(bytes.into())
+        .map_err(|never| match never {})
+        .boxed_unsync()
+}
+
+/// The upstream response with its body streamed, not read to the end first,
+/// so server-sent events, long polls and large downloads reach the client as
+/// the app writes them.
+fn stream_upstream(upstream_resp: reqwest::Response) -> Response<BoxBody> {
+    use http_body_util::BodyExt;
+    let status = StatusCode::from_u16(upstream_resp.status().as_u16())
+        .unwrap_or(StatusCode::INTERNAL_SERVER_ERROR);
+    let mut resp_builder = Response::builder().status(status);
+    for (key, value) in upstream_resp.headers() {
+        resp_builder = resp_builder.header(key.as_str(), value.as_bytes());
+    }
+    let body = Response::<reqwest::Body>::from(upstream_resp)
+        .into_body()
+        .map_err(std::io::Error::other)
+        .boxed_unsync();
+    resp_builder.body(body).unwrap()
+}
 
 async fn run_http_proxy(
     port: u16,
@@ -323,7 +351,7 @@ async fn handle_http_request(
             return Ok(Response::builder()
                 .status(StatusCode::OK)
                 .header("content-type", "text/plain")
-                .body(BoxBody::new(hyper::body::Bytes::from(key_auth)))
+                .body(full(hyper::body::Bytes::from(key_auth)))
                 .unwrap());
         }
     }
@@ -347,9 +375,7 @@ async fn handle_http_request(
             return Ok(Response::builder()
                 .status(StatusCode::MOVED_PERMANENTLY)
                 .header("location", location)
-                .body(BoxBody::new(hyper::body::Bytes::from(
-                    "301 Moved Permanently\n",
-                )))
+                .body(full(hyper::body::Bytes::from("301 Moved Permanently\n")))
                 .unwrap());
         }
     }
@@ -388,7 +414,7 @@ async fn handle_websocket_upgrade(
             tracing::warn!(upstream_port, err = %e, "websocket upstream connect failed");
             return Ok(Response::builder()
                 .status(StatusCode::BAD_GATEWAY)
-                .body(BoxBody::new(Bytes::from("502 Bad Gateway\n")))
+                .body(full(Bytes::from("502 Bad Gateway\n")))
                 .unwrap());
         }
     };
@@ -406,7 +432,7 @@ async fn handle_websocket_upgrade(
         tracing::warn!(err = %e, "websocket upstream write failed");
         return Ok(Response::builder()
             .status(StatusCode::BAD_GATEWAY)
-            .body(BoxBody::new(Bytes::from("502 Bad Gateway\n")))
+            .body(full(Bytes::from("502 Bad Gateway\n")))
             .unwrap());
     }
 
@@ -420,7 +446,7 @@ async fn handle_websocket_upgrade(
                 tracing::warn!("websocket upstream closed before response");
                 return Ok(Response::builder()
                     .status(StatusCode::BAD_GATEWAY)
-                    .body(BoxBody::new(Bytes::from("502 Bad Gateway\n")))
+                    .body(full(Bytes::from("502 Bad Gateway\n")))
                     .unwrap());
             }
             Ok(n) => {
@@ -437,7 +463,7 @@ async fn handle_websocket_upgrade(
                 tracing::warn!(err = %e, "websocket upstream read failed");
                 return Ok(Response::builder()
                     .status(StatusCode::BAD_GATEWAY)
-                    .body(BoxBody::new(Bytes::from("502 Bad Gateway\n")))
+                    .body(full(Bytes::from("502 Bad Gateway\n")))
                     .unwrap());
             }
         }
@@ -458,7 +484,7 @@ async fn handle_websocket_upgrade(
         tracing::warn!(status_code, "websocket upstream rejected upgrade");
         return Ok(Response::builder()
             .status(StatusCode::from_u16(status_code).unwrap_or(StatusCode::BAD_GATEWAY))
-            .body(BoxBody::new(Bytes::from("upstream rejected websocket\n")))
+            .body(full(Bytes::from("upstream rejected websocket\n")))
             .unwrap());
     }
 
@@ -505,7 +531,7 @@ async fn handle_websocket_upgrade(
         }
     });
 
-    Ok(resp.body(BoxBody::new(Bytes::new())).unwrap())
+    Ok(resp.body(full(Bytes::new())).unwrap())
 }
 
 /// Forward a request to the upstream app based on the Host header.
@@ -527,7 +553,7 @@ async fn forward_request(
             tracing::debug!(host, "no route found");
             let resp = Response::builder()
                 .status(StatusCode::BAD_GATEWAY)
-                .body(BoxBody::new(hyper::body::Bytes::from(
+                .body(full(hyper::body::Bytes::from(
                     "502 Bad Gateway: no app configured for this domain\n",
                 )))
                 .unwrap();
@@ -583,23 +609,12 @@ async fn forward_request(
     }
 
     match upstream_req.send().await {
-        Ok(upstream_resp) => {
-            let status = StatusCode::from_u16(upstream_resp.status().as_u16())
-                .unwrap_or(StatusCode::INTERNAL_SERVER_ERROR);
-
-            let mut resp_builder = Response::builder().status(status);
-            for (key, value) in upstream_resp.headers() {
-                resp_builder = resp_builder.header(key.as_str(), value.as_bytes());
-            }
-
-            let body = upstream_resp.bytes().await.unwrap_or_default();
-            Ok(resp_builder.body(BoxBody::new(body)).unwrap())
-        }
+        Ok(upstream_resp) => Ok(stream_upstream(upstream_resp)),
         Err(e) => {
             tracing::warn!(host, upstream_port, err = %e, "upstream request failed");
             let resp = Response::builder()
                 .status(StatusCode::BAD_GATEWAY)
-                .body(BoxBody::new(hyper::body::Bytes::from(
+                .body(full(hyper::body::Bytes::from(
                     "502 Bad Gateway: upstream error\n",
                 )))
                 .unwrap();
@@ -666,6 +681,47 @@ fn load_private_key(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn upstream_body_is_passed_on_as_it_arrives() {
+        use http_body_util::BodyExt;
+
+        // An upstream that sends one event, then waits until told to finish
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let (finish, finished) = tokio::sync::oneshot::channel::<()>();
+        tokio::spawn(async move {
+            let (mut socket, _) = listener.accept().await.unwrap();
+            let mut buf = [0u8; 1024];
+            let _ = socket.read(&mut buf).await;
+            let head = "HTTP/1.1 200 OK\r\ncontent-type: text/event-stream\r\n\
+                        transfer-encoding: chunked\r\n\r\n";
+            socket.write_all(head.as_bytes()).await.unwrap();
+            socket.write_all(b"7\r\ndata: 1\r\n").await.unwrap();
+            finished.await.unwrap();
+            socket
+                .write_all(b"7\r\ndata: 2\r\n0\r\n\r\n")
+                .await
+                .unwrap();
+        });
+
+        let upstream = reqwest::get(format!("http://{addr}/")).await.unwrap();
+        let resp = stream_upstream(upstream);
+        assert_eq!(resp.headers()["content-type"], "text/event-stream");
+        let mut body = resp.into_body();
+
+        // The first event arrives while the upstream is still open
+        let first = tokio::time::timeout(std::time::Duration::from_secs(5), body.frame())
+            .await
+            .expect("first event held back until the response ended")
+            .unwrap()
+            .unwrap();
+        assert_eq!(first.into_data().unwrap(), "data: 1");
+
+        finish.send(()).unwrap();
+        let rest = body.collect().await.unwrap().to_bytes();
+        assert_eq!(rest, "data: 2");
+    }
 
     #[test]
     fn route_table_crud() {

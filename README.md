@@ -1,8 +1,8 @@
 <p align="center">
-  <img src="assets/vela-icon.svg" width="128" height="128" alt="Vela">
+  <a href="https://vela.raskell.io">
+    <img src=".github/assets/banner.png" alt="Vela: ship to your own server with no downtime. One binary, no containers, automatic TLS." width="100%">
+  </a>
 </p>
-
-# Vela
 
 No-downtime app deployment on bare metal. One binary. No containers. No bullshit.
 
@@ -241,4 +241,4 @@ cargo install --path .
 
 ## License
 
-MIT
+MIT. See [LICENSE](LICENSE).

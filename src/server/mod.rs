@@ -924,12 +924,13 @@ pub fn internal_secret(args: InternalSecretArgs) -> Result<()> {
 }
 
 /// The secret value piped to `_secret set`, without its trailing line ending.
+/// A line ending alone is an empty value; no input at all is an error.
 fn secret_value_from_stdin(input: &str) -> Result<String> {
-    let value = input.strip_suffix('\n').unwrap_or(input);
-    let value = value.strip_suffix('\r').unwrap_or(value);
-    if value.is_empty() {
+    if input.is_empty() {
         anyhow::bail!("no secret value on stdin");
     }
+    let value = input.strip_suffix('\n').unwrap_or(input);
+    let value = value.strip_suffix('\r').unwrap_or(value);
     Ok(value.to_string())
 }
 
@@ -1134,6 +1135,7 @@ mod tests {
     fn secret_value_from_stdin_drops_line_ending() {
         assert_eq!(secret_value_from_stdin("v=1\n").unwrap(), "v=1");
         assert_eq!(secret_value_from_stdin("v\r\n").unwrap(), "v");
+        assert_eq!(secret_value_from_stdin("\n").unwrap(), "");
         assert!(secret_value_from_stdin("").is_err());
     }
 

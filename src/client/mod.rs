@@ -172,8 +172,10 @@ pub fn secret(args: SecretArgs) -> Result<()> {
                 }
             };
             let server = resolve_server(server, &manifest)?;
-            // The value goes over stdin: sudo logs the command line.
-            ssh::run_vela_with_input(&server, &["_secret", "set", &app, &key], value.as_bytes())?;
+            // The value goes over stdin: sudo logs the command line. The line
+            // ending tells an empty value from no value at all.
+            let input = format!("{value}\n");
+            ssh::run_vela_with_input(&server, &["_secret", "set", &app, &key], input.as_bytes())?;
         }
         SecretAction::List {
             app,

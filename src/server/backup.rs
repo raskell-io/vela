@@ -30,6 +30,10 @@ pub async fn run_backup(
     if config.include.app_data {
         let apps = state.list_apps()?;
         for app in &apps {
+            if !backs_up_app_data(state, &app.name) {
+                tracing::info!(app = %app.name, "skipping app data ([backup] app_data = false)");
+                continue;
+            }
             let data_dir = apps_dir.join(&app.name).join("data");
             if data_dir.exists() {
                 let dest = tmp_dir.join("app_data").join(&app.name);
@@ -125,6 +129,15 @@ pub async fn run_backup(
     let _ = std::fs::remove_file(&tarball_path);
 
     Ok(())
+}
+
+/// Whether an app's data directory goes into backups: yes, unless its
+/// `Vela.toml` says `[backup] app_data = false`.
+fn backs_up_app_data(state: &ServerState, app: &str) -> bool {
+    match state.get_app(app) {
+        Ok(Some(config)) => config.backup_app_data,
+        _ => true,
+    }
 }
 
 /// Parse schedule string into an interval in seconds.
@@ -228,7 +241,12 @@ fn enforce_retention(destination: &str, retain: u32) -> Result<()> {
     Ok(())
 }
 
-/// Checkpoint any SQLite WAL files in a directory for a consistent backup.
+/// Checkpoint any SQLite WAL files in a directory before it is copied.
+///
+/// Best effort only: it looks at top-level `*.db` files, needs the `sqlite3`
+/// CLI, cannot open SQLCipher files, and the copy that follows reads files
+/// the app may still be writing. Apps that need consistent backups set
+/// `[backup] app_data = false` and back up their own data.
 fn checkpoint_sqlite_wals(data_dir: &Path) {
     if let Ok(entries) = std::fs::read_dir(data_dir) {
         for entry in entries.flatten() {
@@ -300,6 +318,62 @@ mod tests {
             .filter_map(|e| e.ok())
             .collect();
         assert_eq!(remaining.len(), 2);
+    }
+
+    #[tokio::test]
+    async fn app_data_opt_out_is_skipped() {
+        use crate::config::{BackupInclude, ServerConfig};
+        use std::collections::HashMap;
+
+        let tmp = tempfile::tempdir().unwrap();
+        let server = ServerConfig {
+            data_dir: tmp.path().join("vela"),
+            ..Default::default()
+        };
+        let state = ServerState::open(&server).unwrap();
+        for app in ["kept", "skipped"] {
+            state
+                .register_app(
+                    app,
+                    "x.test",
+                    "binary",
+                    None,
+                    None,
+                    "blue-green",
+                    5,
+                    HashMap::new(),
+                )
+                .unwrap();
+            let data = server.apps_dir().join(app).join("data");
+            std::fs::create_dir_all(&data).unwrap();
+            std::fs::write(data.join("file.txt"), app).unwrap();
+        }
+        state.set_app_backup_data("skipped", false).unwrap();
+
+        let dest = tmp.path().join("backups");
+        let config = BackupConfig {
+            schedule: "daily".into(),
+            retain: 7,
+            destination: dest.to_string_lossy().into(),
+            include: BackupInclude {
+                app_data: true,
+                secrets: false,
+                postgres: false,
+            },
+        };
+        run_backup(&config, &server.apps_dir(), &server.services_dir(), &state)
+            .await
+            .unwrap();
+
+        let tarball = std::fs::read_dir(&dest).unwrap().next().unwrap().unwrap();
+        let listing = std::process::Command::new("tar")
+            .arg("tzf")
+            .arg(tarball.path())
+            .output()
+            .unwrap();
+        let listing = String::from_utf8(listing.stdout).unwrap();
+        assert!(listing.contains("app_data/kept/file.txt"), "{listing}");
+        assert!(!listing.contains("skipped"), "{listing}");
     }
 
     #[test]

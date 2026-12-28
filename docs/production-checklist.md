@@ -189,8 +189,8 @@ vela logs your-app -f
 # View stderr
 vela logs your-app --stderr
 
-# Set a secret
-vela secret set your-app DATABASE_URL=postgres://...
+# Set a secret (prompts for the value, or pipe it in)
+vela secret set your-app DATABASE_URL
 
 # Roll back to previous release
 vela rollback your-app
@@ -223,6 +223,8 @@ sudo systemctl restart vela
 ```
 
 For S3 backups, set `destination = "s3://your-bucket/vela-backups"` and ensure the AWS CLI is installed and configured.
+
+The app data copy is taken while apps run and is not a consistent database backup; SQLCipher files are never checkpointed. Read [the limits](configuration.md#limits-of-the-app-data-backup) and set `[backup] app_data = false` for apps that back up their own data.
 
 Trigger a manual backup anytime:
 

@@ -347,7 +347,7 @@ async fn restore_apps(
 
         // Same environment as a deploy: manifest env, secrets, service exports
         let secrets = state.get_secrets(&app.name)?;
-        let mut env_vars = app_env(&app.env, &secrets);
+        let mut env_vars = app_env(&app.env, &secrets, &data_dir);
         match resolve_service_secrets(&app.services, &secrets) {
             Ok(services) => {
                 let mut sm = service_manager.lock().await;
@@ -615,6 +615,7 @@ pub fn internal_deploy(args: InternalDeployArgs) -> Result<()> {
         manifest.env.clone(),
     )?;
     state.set_app_services(app_name, manifest.services.clone())?;
+    state.set_app_backup_data(app_name, manifest.backup.app_data)?;
 
     // Generate release ID and extract
     let release_id = deploy::generate_release_id();
@@ -624,9 +625,9 @@ pub fn internal_deploy(args: InternalDeployArgs) -> Result<()> {
     let data_dir = deploy::ensure_data_dir(&config.apps_dir(), app_name)?;
     sandbox::prepare_sandbox(app_name, &release_dir, &data_dir)?;
 
-    // Collect env vars (manifest env + secrets)
+    // Collect env vars (manifest env + secrets), the same for hooks and app
     let secrets = state.get_secrets(app_name)?;
-    let env_vars = app_env(&manifest.env, &secrets);
+    let env_vars = app_env(&manifest.env, &secrets, &data_dir);
 
     // Run pre_start hook if configured
     if let Some(ref pre_start) = manifest.deploy.pre_start {
@@ -732,13 +733,15 @@ pub fn internal_deploy(args: InternalDeployArgs) -> Result<()> {
     })
 }
 
-/// Environment for an app process, the same for deploy, rollback and restore:
-/// the manifest `[env]` with `${secret:KEY}` resolved, then every secret whose
-/// key the manifest does not set. Service exports are added after this, only
-/// for keys still unset. Sorted by key so restarts are deterministic.
+/// Environment for an app process and its deploy hooks, the same for deploy,
+/// rollback and restore: the manifest `[env]` with `${secret:KEY}` resolved,
+/// then every secret whose key the manifest does not set, all with
+/// `${data_dir}` expanded. Service exports are added after this, only for keys
+/// still unset. Sorted by key so restarts are deterministic.
 fn app_env(
     env: &std::collections::HashMap<String, String>,
     secrets: &[(String, String)],
+    data_dir: &Path,
 ) -> Vec<(String, String)> {
     let mut vars: Vec<(String, String)> = env
         .iter()
@@ -752,6 +755,10 @@ fn app_env(
         .collect();
     vars.sort();
     add_missing_env(&mut vars, secrets.iter().cloned());
+    let data_dir = data_dir.to_string_lossy();
+    for (_, value) in &mut vars {
+        *value = value.replace("${data_dir}", &data_dir);
+    }
     vars
 }
 
@@ -839,8 +846,8 @@ pub fn internal_rollback(args: InternalRollbackArgs) -> Result<()> {
                 binary_name: binary_name.to_string(),
                 app_type: app.app_type.clone(),
                 strategy: app.deploy_strategy.clone(),
-                data_dir,
-                env_vars: app_env(&app.env, &secrets),
+                data_dir: data_dir.clone(),
+                env_vars: app_env(&app.env, &secrets, &data_dir),
                 health_path: app.health_path.clone(),
                 drain_seconds: app.drain_seconds,
                 domain: app.domain.clone(),
@@ -864,13 +871,29 @@ pub fn internal_rollback(args: InternalRollbackArgs) -> Result<()> {
 /// Internal secret management — called by the client over SSH.
 pub fn internal_secret(args: InternalSecretArgs) -> Result<()> {
     match args.action {
-        InternalSecretAction::Set { app, pair, config } => {
+        InternalSecretAction::Set { app, key, config } => {
             let config = ServerConfig::load(&config)?;
             let state = state::ServerState::open(&config)?;
 
-            let (key, value) = pair.split_once('=').context("expected KEY=VALUE format")?;
+            let (key, value) = match key.split_once('=') {
+                // Older clients send KEY=VALUE as an argument.
+                Some((key, value)) => {
+                    eprintln!(
+                        "warning: the value of {key} was passed on the command line, \
+                         which sudo logs; upgrade the vela client and rotate this secret"
+                    );
+                    (key.to_string(), value.to_string())
+                }
+                None => {
+                    let mut input = String::new();
+                    std::io::stdin()
+                        .read_to_string(&mut input)
+                        .context("failed to read secret value from stdin")?;
+                    (key, secret_value_from_stdin(&input)?)
+                }
+            };
 
-            state.set_secret(&app, key, value)?;
+            state.set_secret(&app, &key, &value)?;
             println!("set secret {key} for {app}");
         }
         InternalSecretAction::List { app, config } => {
@@ -898,6 +921,17 @@ pub fn internal_secret(args: InternalSecretArgs) -> Result<()> {
         }
     }
     Ok(())
+}
+
+/// The secret value piped to `_secret set`, without its trailing line ending.
+/// A line ending alone is an empty value; no input at all is an error.
+fn secret_value_from_stdin(input: &str) -> Result<String> {
+    if input.is_empty() {
+        anyhow::bail!("no secret value on stdin");
+    }
+    let value = input.strip_suffix('\n').unwrap_or(input);
+    let value = value.strip_suffix('\r').unwrap_or(value);
+    Ok(value.to_string())
 }
 
 /// Internal logs command — called by the client over SSH.
@@ -967,33 +1001,8 @@ pub fn internal_backup(args: InternalBackupArgs) -> Result<()> {
 /// Generate and install a systemd service file for `vela serve`.
 pub fn setup(args: SetupArgs) -> Result<()> {
     let vela_bin = std::env::current_exe().context("failed to determine vela binary path")?;
-    let vela_bin = vela_bin.display();
-    let config_path = args.config.display();
-
-    let unit = format!(
-        r#"[Unit]
-Description=Vela deployment server
-After=network.target
-
-[Service]
-Type=simple
-ExecStart={vela_bin} serve --config {config_path}
-ExecReload=/bin/kill -HUP $MAINPID
-Restart=always
-RestartSec=5
-Environment=RUST_LOG=info
-
-# Hardening
-NoNewPrivileges=true
-ProtectSystem=strict
-ProtectHome=true
-ReadWritePaths=/var/vela
-PrivateTmp=true
-
-[Install]
-WantedBy=multi-user.target
-"#
-    );
+    let config = ServerConfig::load(&args.config)?;
+    let unit = systemd_unit(&vela_bin, &args.config, &config);
 
     let service_path = Path::new("/etc/systemd/system/vela.service");
 
@@ -1018,8 +1027,42 @@ WantedBy=multi-user.target
     Ok(())
 }
 
+/// The systemd unit for `vela serve`.
+fn systemd_unit(vela_bin: &Path, config_path: &Path, config: &ServerConfig) -> String {
+    let vela_bin = vela_bin.display();
+    let config_path = config_path.display();
+    let nofile = config.limits.nofile;
+
+    format!(
+        r#"[Unit]
+Description=Vela deployment server
+After=network.target
+
+[Service]
+Type=simple
+ExecStart={vela_bin} serve --config {config_path}
+ExecReload=/bin/kill -HUP $MAINPID
+Restart=always
+RestartSec=5
+Environment=RUST_LOG=info
+# Apps and services are children of vela and inherit this limit
+LimitNOFILE={nofile}
+
+# Hardening
+NoNewPrivileges=true
+ProtectSystem=strict
+ProtectHome=true
+ReadWritePaths=/var/vela
+PrivateTmp=true
+
+[Install]
+WantedBy=multi-user.target
+"#
+    )
+}
+
 #[cfg(test)]
-mod env_tests {
+mod tests {
     use super::*;
     use std::collections::HashMap;
 
@@ -1039,7 +1082,7 @@ mod env_tests {
             ),
             ("API_KEY".to_string(), "from-manifest".to_string()),
         ]);
-        let vars = app_env(&env, &secrets());
+        let vars = app_env(&env, &secrets(), Path::new("/d"));
         assert_eq!(
             vars,
             vec![
@@ -1053,7 +1096,7 @@ mod env_tests {
     #[test]
     fn service_exports_only_fill_unset_keys() {
         let env = HashMap::from([("DATABASE_URL".to_string(), "mine".to_string())]);
-        let mut vars = app_env(&env, &[]);
+        let mut vars = app_env(&env, &[], Path::new("/d"));
         add_missing_env(
             &mut vars,
             vec![
@@ -1063,6 +1106,55 @@ mod env_tests {
         );
         assert_eq!(vars[0].1, "mine");
         assert_eq!(vars[1].0, "NATS_URL");
+    }
+
+    #[test]
+    fn data_dir_is_expanded_for_app_and_hooks() {
+        let env = HashMap::from([(
+            "DATABASE_PATH".to_string(),
+            "${data_dir}/app.db".to_string(),
+        )]);
+        let secrets = vec![("BACKUP_DIR".to_string(), "${data_dir}/bak".to_string())];
+        let vars = app_env(&env, &secrets, Path::new("/var/vela/apps/app/data"));
+        assert_eq!(
+            vars,
+            vec![
+                (
+                    "DATABASE_PATH".to_string(),
+                    "/var/vela/apps/app/data/app.db".to_string()
+                ),
+                (
+                    "BACKUP_DIR".to_string(),
+                    "/var/vela/apps/app/data/bak".to_string()
+                ),
+            ]
+        );
+    }
+
+    #[test]
+    fn secret_value_from_stdin_drops_line_ending() {
+        assert_eq!(secret_value_from_stdin("v=1\n").unwrap(), "v=1");
+        assert_eq!(secret_value_from_stdin("v\r\n").unwrap(), "v");
+        assert_eq!(secret_value_from_stdin("\n").unwrap(), "");
+        assert!(secret_value_from_stdin("").is_err());
+    }
+
+    #[test]
+    fn systemd_unit_sets_nofile_limit() {
+        let mut config = ServerConfig::default();
+        let unit = systemd_unit(
+            Path::new("/usr/local/bin/vela"),
+            Path::new("/etc/vela/server.toml"),
+            &config,
+        );
+        assert!(unit.contains("\nLimitNOFILE=65536\n"), "{unit}");
+        assert!(
+            unit.contains("\nExecStart=/usr/local/bin/vela serve --config /etc/vela/server.toml\n")
+        );
+
+        config.limits.nofile = 131072;
+        let unit = systemd_unit(Path::new("/v"), Path::new("/c"), &config);
+        assert!(unit.contains("\nLimitNOFILE=131072\n"));
     }
 
     #[test]

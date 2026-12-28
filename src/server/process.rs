@@ -152,11 +152,8 @@ impl ProcessManager {
             .stdout(stdout_file)
             .stderr(stderr_file);
 
-        // Set user-defined env vars
-        for (key, value) in env_vars {
-            let resolved = value.replace("${data_dir}", &data_dir.to_string_lossy());
-            cmd.env(key, resolved);
-        }
+        // User-defined env vars, `${data_dir}` already expanded (see `app_env`)
+        cmd.envs(env_vars.iter().map(|(k, v)| (k, v)));
 
         let child = cmd.spawn().map_err(|e| ProcessError::StartFailed {
             app: app_name.to_string(),

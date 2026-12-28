@@ -18,6 +18,24 @@ Vela 0.6 runs any number of apps and their services on one Linux server you own,
 
 What it deliberately does not do: containers or images, a REST or gRPC control API, its own auth, a database for its own state, or more than one machine. The last one is the boundary this page proposes to move; the others stay.
 
+## Unreleased
+
+Fixes found while preparing a Phoenix app with thousands of SQLite files for Vela. Not released yet.
+
+- **Forwarding headers.** The proxy keeps the client's `Host` (it used to send `127.0.0.1:<port>`) and sets `X-Forwarded-For`, `X-Real-IP`, `X-Forwarded-Proto` and `X-Forwarded-Host`, also for WebSocket upgrades. Client-sent `X-Forwarded-*`, `X-Real-IP` and `Forwarded` headers are dropped.
+- **Open-file limit.** `[limits] nofile` in server.toml (default 65536) becomes `LimitNOFILE` in the unit `vela setup` writes; the daemon, apps and services inherit it.
+- **Secrets over stdin.** `vela secret set <app> KEY` reads the value from stdin (hidden prompt on a terminal) and sends it over stdin to `sudo vela _secret set <app> KEY`, so it no longer lands in the server's sudo log or `ps`.
+- **`${data_dir}` in hooks.** `pre_start` and `post_deploy` get `[env]` values with `${data_dir}` expanded, like the app.
+- **Backup opt-out.** `[backup] app_data = false` in `Vela.toml` keeps an app's `data/` out of scheduled backups; the docs now state what the live copy cannot guarantee (consistency, SQLCipher, nested databases).
+
+### Upgrade notes
+
+1. **Upgrade the server before the clients.** A new client sends `_secret set <app> KEY` with the value on stdin, which an old server rejects (`expected KEY=VALUE format`). A new server still accepts the old `KEY=VALUE` argument and prints a warning.
+2. **Rotate secrets set with an older client.** Their values are in the server's auth log (`/var/log/auth.log` or `journalctl _COMM=sudo`).
+3. **Rewrite the unit** to get the file limit: `sudo vela setup && sudo systemctl restart vela` (apps restart with the daemon).
+4. **Apps now see the real `Host`.** Apps that matched on `127.0.0.1` or rejected unknown hosts may need their allowed hosts set to the app's domain. Behind Cloudflare, `X-Forwarded-For` is now the Cloudflare edge address; use `CF-Connecting-IP` for the visitor.
+5. `vela secret set <app> KEY=VALUE` still works but leaves the value in your shell history; prefer `KEY` and stdin.
+
 ## Vision
 
 **Vela is the scheduler for people who own their machines: one binary that runs any workload on one to a few dozen servers, with nothing to operate besides SSH and the filesystem.**

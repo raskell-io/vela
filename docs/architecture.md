@@ -80,6 +80,21 @@ HTTP requests are automatically redirected to HTTPS (301) when TLS is configured
 
 WebSocket upgrade requests are forwarded to the app. After the app answers with `101 Switching Protocols`, the proxy tunnels bytes in both directions between client and app until either side closes. Phoenix LiveView and channels work without extra configuration.
 
+### Forwarding headers
+
+The proxy passes the client's `Host` to the app unchanged and adds:
+
+| Header | Value |
+|--------|-------|
+| `X-Forwarded-For` | IP address of the TCP peer (one address) |
+| `X-Real-IP` | Same address |
+| `X-Forwarded-Proto` | `https` on the HTTPS listener, `http` on the HTTP listener |
+| `X-Forwarded-Host` | The client's `Host` header |
+
+Any `X-Forwarded-*`, `X-Real-IP` or `Forwarded` header the client sent is removed first, so a client cannot claim another address or scheme. Vela is meant to be the first hop: behind Cloudflare or another proxy, the peer is that proxy, and the real client address is in its own header (see [Cloudflare](cloudflare.md#real-ip-headers)). The same headers go with WebSocket upgrades.
+
+In Phoenix, read them with [`remote_ip`](https://hex.pm/packages/remote_ip) or `Plug.RewriteOn` (`plug Plug.RewriteOn, [:x_forwarded_proto, :x_forwarded_host]`).
+
 ### Redirects
 
 The proxy never follows upstream redirects. A `302` from your app, including its `Set-Cookie` headers, reaches the browser unchanged.
@@ -105,6 +120,8 @@ This ensures the daemon is always the parent of all app processes and can superv
 ## Process Manager
 
 Each app runs as a child process of the Vela daemon. The process manager:
+
+Apps inherit the daemon's resource limits, including the open-file limit `LimitNOFILE` that `vela setup` writes from `[limits] nofile` in server.toml.
 
 1. **Allocates a port** from the range 10000-20000
 2. **Starts the process** with `PORT`, `VELA_DATA_DIR`, and user-defined env vars
@@ -218,7 +235,7 @@ The daemon supervises NATS alongside your apps. If the NATS process exits unexpe
 Vela can automatically back up app data, secrets, and Postgres databases on a schedule. Configure `[backup]` in `server.toml`.
 
 Backups include:
-- **App data** — SQLite databases and persistent files (with WAL checkpoint before copy)
+- **App data** — SQLite databases and persistent files, copied while the app runs (best-effort WAL checkpoint first; see [the limits](configuration.md#limits-of-the-app-data-backup); an app opts out with `[backup] app_data = false`)
 - **Secrets** — `secrets.env` and `app.toml` config files
 - **Postgres** — `pg_dump` of all provisioned databases (gzip compressed)
 

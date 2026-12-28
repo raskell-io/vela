@@ -183,12 +183,13 @@ pub struct SecretArgs {
 
 #[derive(Subcommand)]
 pub enum SecretAction {
-    /// Set a secret: vela secret set <app> KEY=VALUE
+    /// Set a secret: vela secret set <app> KEY (value from stdin)
     Set {
         /// App name
         app: String,
-        /// KEY=VALUE pair
-        pair: String,
+        /// Secret key; the value is read from stdin (hidden when typed).
+        /// KEY=VALUE also works, but leaves the value in your shell history.
+        key: String,
         /// Server address
         #[arg(short, long)]
         server: Option<String>,
@@ -254,10 +255,11 @@ pub struct InternalSecretArgs {
 
 #[derive(Subcommand)]
 pub enum InternalSecretAction {
-    /// Set a secret
+    /// Set a secret; the value is read from stdin so it never appears in
+    /// argv or sudo's log. A legacy KEY=VALUE argument is still accepted.
     Set {
         app: String,
-        pair: String,
+        key: String,
         #[arg(short, long, default_value = "/etc/vela/server.toml")]
         config: PathBuf,
     },

@@ -68,24 +68,8 @@ pub fn upload(server: &str, tarball: &Path, app_name: &str) -> Result<()> {
 /// Tell the remote server to activate a deploy.
 pub fn activate(server: &str, app_name: &str, manifest_toml: &str) -> Result<()> {
     // Send the manifest content via stdin to avoid escaping issues.
-    let mut child = Command::new("ssh")
-        .args(["-o", "StrictHostKeyChecking=accept-new", server])
-        .args(vela_command(&["_deploy", app_name]))
-        .stdin(std::process::Stdio::piped())
-        .spawn()
-        .context("failed to run ssh")?;
-
-    if let Some(stdin) = child.stdin.as_mut() {
-        use std::io::Write;
-        stdin.write_all(manifest_toml.as_bytes())?;
-    }
-
-    let status = child.wait()?;
-    if !status.success() {
-        anyhow::bail!("remote deploy activation failed");
-    }
-
-    Ok(())
+    run_vela_with_input(server, &["_deploy", app_name], manifest_toml.as_bytes())
+        .context("remote deploy activation failed")
 }
 
 /// Prefix for every `vela` invocation on the server. App state, secrets,
@@ -105,6 +89,31 @@ fn vela_command<'a>(args: &[&'a str]) -> Vec<&'a str> {
 /// Run a `vela` subcommand on the server and print its output.
 pub fn run_vela(server: &str, args: &[&str]) -> Result<()> {
     run_remote(server, &vela_command(args))
+}
+
+/// Run a `vela` subcommand on the server with `input` on its stdin, for data
+/// that must stay out of the command line (ssh, sudo and `ps` all show it).
+pub fn run_vela_with_input(server: &str, args: &[&str], input: &[u8]) -> Result<()> {
+    use std::io::Write;
+
+    let mut child = Command::new("ssh")
+        .args(["-o", "StrictHostKeyChecking=accept-new", server])
+        .args(vela_command(args))
+        .stdin(std::process::Stdio::piped())
+        .spawn()
+        .context("failed to run ssh")?;
+
+    // Dropping stdin after the write closes it, so the remote side sees EOF.
+    if let Some(mut stdin) = child.stdin.take() {
+        stdin.write_all(input)?;
+    }
+
+    let status = child.wait()?;
+    if !status.success() {
+        anyhow::bail!("remote command failed with status {status}");
+    }
+
+    Ok(())
 }
 
 /// Run a `vela` subcommand on the server with a TTY (for following logs).

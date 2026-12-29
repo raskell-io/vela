@@ -18,9 +18,9 @@ Vela 0.6 runs any number of apps and their services on one Linux server you own,
 
 What it deliberately does not do: containers or images, a REST or gRPC control API, its own auth, a database for its own state, or more than one machine. The last one is the boundary this page proposes to move; the others stay.
 
-## Unreleased
+## Released in v0.7.0
 
-Fixes found while preparing a Phoenix app with thousands of SQLite files for Vela. Not released yet.
+Fixes found while preparing a Phoenix app with thousands of SQLite files for Vela.
 
 - **Forwarding headers.** The proxy keeps the client's `Host` (it used to send `127.0.0.1:<port>`) and sets `X-Forwarded-For`, `X-Real-IP`, `X-Forwarded-Proto` and `X-Forwarded-Host`, also for WebSocket upgrades. Client-sent `X-Forwarded-*`, `X-Real-IP` and `Forwarded` headers are dropped.
 - **Open-file limit.** `[limits] nofile` in server.toml (default 65536) becomes `LimitNOFILE` in the unit `vela setup` writes; the daemon, apps and services inherit it.
